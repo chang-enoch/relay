@@ -1,5 +1,7 @@
 # Relay
 
+[![CI](https://github.com/chang-enoch/relay/actions/workflows/ci.yml/badge.svg)](https://github.com/chang-enoch/relay/actions/workflows/ci.yml)
+
 A voice-first team chatroom. Relay turns each utterance into a concise
 summary in one shared feed, tracks the requests in it, and keeps messages with outstanding
 requests highlighted until they're completed or cancelled. **Ask Relay** answers read-only
@@ -8,6 +10,7 @@ questions about the room privately, with an option to share the answer.
 ```
 backend/   Python · FastAPI · SQLite or Postgres · Redis (uv)
 frontend/  Next.js static export · TypeScript · Tailwind (npm)
+infra/     Terraform · AWS: CloudFront, S3, ALB, ECS Fargate, RDS, ElastiCache
 ```
 
 ## Run it
@@ -47,6 +50,21 @@ docker compose up -d postgres redis              # then the same suite on Postgr
 RELAY_TEST_DATABASE_URL=postgresql://relay:relay@localhost:5432/relay \
 RELAY_TEST_REDIS_URL=redis://localhost:6379/15 uv run pytest
 ```
+
+## Deploy to AWS
+
+```
+browser ──HTTPS──▶ CloudFront ─┬─ /*          ─▶ S3 (static frontend)
+                               └─ /sessions*  ─▶ ALB ─▶ ECS Fargate (2 tasks)
+                                                           │            │
+                                                  RDS Postgres   ElastiCache (Valkey)
+```
+
+The whole stack is Terraform, deployed from GitHub Actions through OIDC (no stored AWS keys).
+**Actions → Deploy** brings it up from nothing in about 15 minutes, and **Actions → Destroy**
+tears it down. Pushes and pull requests run CI: backend tests on SQLite and on Postgres + Redis
+(including two instances sharing a room), the frontend build, and Terraform validation.
+[`infra/README.md`](infra/README.md) covers the design decisions and how to run it by hand.
 
 ## Try it
 
