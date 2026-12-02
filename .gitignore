@@ -9,3 +9,8 @@ node_modules/
 .pytest_cache/
 *.tsbuildinfo
 out/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
