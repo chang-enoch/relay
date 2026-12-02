@@ -95,9 +95,13 @@ output "app_secret_arn" { value = aws_secretsmanager_secret.app.arn }
 # ---------------------------------------------------------------- GitHub Actions
 
 # GitHub's OIDC tokens let workflows assume a role directly: no AWS keys stored in GitHub.
-variable "github_repo" {
+# The repository as GitHub's OIDC token names it. With immutable subject claims (GitHub's
+# default for new repositories) that is owner@id/repo@id, so a renamed or re-created
+# repository with the same name can't inherit access. Check yours with:
+#   gh api repos/OWNER/REPO/actions/oidc/customization/sub
+variable "github_subject_prefix" {
   type    = string
-  default = "chang-enoch/relay"
+  default = "repo:chang-enoch@131577622/relay@1450856644"
 }
 
 resource "aws_iam_openid_connect_provider" "github" {
@@ -119,7 +123,7 @@ resource "aws_iam_role" "github_deploy" {
       Condition = {
         StringEquals = {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
-          "token.actions.githubusercontent.com:sub" = "repo:${var.github_repo}:ref:refs/heads/main"
+          "token.actions.githubusercontent.com:sub" = "${var.github_subject_prefix}:ref:refs/heads/main"
         }
       }
     }]
