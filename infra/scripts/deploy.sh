@@ -21,7 +21,18 @@ fi
 
 step "Infrastructure (terraform apply)"
 tf_init
-terraform -chdir="$APP_DIR" apply -input=false ${AUTO_APPROVE:+-auto-approve} -var "image_tag=${TAG}"
+apply() { terraform -chdir="$APP_DIR" apply -input=false ${AUTO_APPROVE:+-auto-approve} -var "image_tag=${TAG}"; }
+if ! apply; then
+  # Terraform's ElastiCache waiter sometimes errors although the cache came up fine, which
+  # marks it tainted (a second apply would rebuild it). If AWS says it's available, keep it.
+  status="$(aws elasticache describe-replication-groups --replication-group-id relay \
+    --query 'ReplicationGroups[0].Status' --output text 2>/dev/null || true)"
+  if [[ "$status" == "available" ]]; then
+    terraform -chdir="$APP_DIR" untaint aws_elasticache_replication_group.main 2>/dev/null || true
+  fi
+  step "Retrying terraform apply once"
+  apply
+fi
 
 step "Frontend build"
 (cd "$ROOT/frontend" && npm ci --no-audit --no-fund >/dev/null && NEXT_PUBLIC_API_URL= NEXT_TELEMETRY_DISABLED=1 npm run build >/dev/null)
@@ -40,4 +51,7 @@ aws cloudfront create-invalidation --distribution-id "$DIST" --paths "/*" --quer
 
 step "Done"
 echo "Relay is live at ${URL}"
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+  echo "### Relay is live at ${URL} (image \`${TAG}\`)" >> "$GITHUB_STEP_SUMMARY"
+fi
 echo "(a brand-new CloudFront distribution can take a few minutes to answer everywhere)"

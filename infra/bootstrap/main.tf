@@ -91,3 +91,82 @@ resource "aws_secretsmanager_secret" "app" {
 output "state_bucket" { value = aws_s3_bucket.tfstate.bucket }
 output "ecr_repository_url" { value = aws_ecr_repository.api.repository_url }
 output "app_secret_arn" { value = aws_secretsmanager_secret.app.arn }
+
+# ---------------------------------------------------------------- GitHub Actions
+
+# GitHub's OIDC tokens let workflows assume a role directly: no AWS keys stored in GitHub.
+variable "github_repo" {
+  type    = string
+  default = "chang-enoch/relay"
+}
+
+resource "aws_iam_openid_connect_provider" "github" {
+  url            = "https://token.actions.githubusercontent.com"
+  client_id_list = ["sts.amazonaws.com"]
+}
+
+# Assumable only by workflows running on this repository's main branch
+# (not pull requests, not forks, not other branches).
+resource "aws_iam_role" "github_deploy" {
+  name                 = "relay-github-deploy"
+  max_session_duration = 7200
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Principal = { Federated = aws_iam_openid_connect_provider.github.arn }
+      Condition = {
+        StringEquals = {
+          "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+          "token.actions.githubusercontent.com:sub" = "repo:${var.github_repo}:ref:refs/heads/main"
+        }
+      }
+    }]
+  })
+}
+
+# Everything the app stack touches except IAM...
+resource "aws_iam_role_policy_attachment" "github_power_user" {
+  role       = aws_iam_role.github_deploy.name
+  policy_arn = "arn:aws:iam::aws:policy/PowerUserAccess"
+}
+
+# ...and, for IAM, only the app stack's two relay-ecs-* roles (the deploy role can't edit
+# itself), with the only attachable managed policy pinned to the ECS execution policy.
+resource "aws_iam_role_policy" "github_iam" {
+  name = "manage-relay-ecs-roles"
+  role = aws_iam_role.github_deploy.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "EcsRoles"
+        Effect = "Allow"
+        Action = [
+          "iam:CreateRole", "iam:DeleteRole", "iam:GetRole", "iam:UpdateRole", "iam:TagRole", "iam:UntagRole",
+          "iam:UpdateAssumeRolePolicy", "iam:PutRolePolicy", "iam:DeleteRolePolicy", "iam:GetRolePolicy",
+          "iam:ListRolePolicies", "iam:ListAttachedRolePolicies", "iam:ListInstanceProfilesForRole", "iam:PassRole",
+        ]
+        Resource = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/relay-ecs-*"
+      },
+      {
+        Sid      = "EcsRolePolicies"
+        Effect   = "Allow"
+        Action   = ["iam:AttachRolePolicy", "iam:DetachRolePolicy"]
+        Resource = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/relay-ecs-*"
+        Condition = {
+          ArnEquals = { "iam:PolicyARN" = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy" }
+        }
+      },
+      {
+        Sid      = "ServiceLinkedRoles"
+        Effect   = "Allow"
+        Action   = "iam:CreateServiceLinkedRole"
+        Resource = "*"
+      },
+    ]
+  })
+}
+
+output "github_deploy_role_arn" { value = aws_iam_role.github_deploy.arn }

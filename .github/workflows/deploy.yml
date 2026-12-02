@@ -1,0 +1,52 @@
+name: Deploy
+
+# Manual: brings the whole AWS stack up from nothing (~15 min) or updates it (~3 min).
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write # OIDC: assume the AWS role without stored keys
+  contents: read
+
+# Never let a deploy and a destroy run at once.
+concurrency:
+  group: aws
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-2
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-duration-seconds: 3600
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false # the script reads `terraform output -raw`
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # The tasks run on Graviton (ARM64); build that image on this x86 runner.
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Image → terraform apply → frontend upload
+        run: infra/scripts/deploy.sh
+        env:
+          AUTO_APPROVE: "1"
