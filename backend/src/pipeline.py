@@ -15,7 +15,7 @@ from . import config, llm, state, stt, tts
 from .db import Database, IntegrityError, Row, Tx, dumps, iso, new_id, now
 from .hub import Hub
 from .requests_engine import ActionError, Actor, Context, VersionConflict, execute
-from .turns import Floor, MemoryFloors, Turn
+from .turns import Floor, MemoryFloors, RedisFloors, Turn
 
 log = logging.getLogger("relay.pipeline")
 
@@ -79,13 +79,16 @@ class Room:
     async def cancel_turn(self, pid: str) -> None:
         await self._change_floor(lambda f: f.cancel(pid))
 
-    async def release_turn(self, pid: str, mode: str | None = None, process: bool = True) -> None:
+    async def release_turn(self, pid: str, mode: str | None = None) -> None:
+        self._end_local_turns(pid, mode, process=True)
+        if mode in (None, "team"):
+            await self._change_floor(lambda f: f.release(pid))
+
+    def _end_local_turns(self, pid: str, mode: str | None, process: bool) -> None:
         for m in ("team", "ask"):
             if mode in (None, m) and (turn := self.turns.pop((pid, m), None)):
                 self.spawn(self._finish(turn, process))
                 self.send(ephemeral("turn.ended", {"turn_id": turn.id, "mode": turn.mode}), pid)
-        if mode in (None, "team"):
-            await self._change_floor(lambda f: f.release(pid))
 
     def start_turn(self, turn: Turn) -> None:
         pid = turn.participant_id
@@ -153,10 +156,9 @@ class Room:
                     if turn := self.turns.pop((pid, m), None):
                         self.spawn(self._finish(turn, process=False))
                 return
-            floor = await self.app.floors.get(self.session_id)
-            if floor.involves(pid) or any(k[0] == pid for k in self.turns):
-                await self._change_floor(lambda f: f.cancel(pid))
-                await self.release_turn(pid, process=False)
+            self._end_local_turns(pid, None, process=False)
+            if (await self.app.floors.get(self.session_id)).involves(pid):
+                await self._change_floor(lambda f: (f.cancel(pid), f.release(pid)))
         self.leases[pid] = self.spawn(expire())
 
     # ------------------------------------------------------------ shutdown
@@ -171,11 +173,12 @@ class Room:
 
 
 class App:
-    def __init__(self, db: Database, hub: Hub, floors=None):
+    def __init__(self, db: Database, hub: Hub, floors: MemoryFloors | RedisFloors):
         self.db = db
         self.hub = hub
-        self.floors = floors or MemoryFloors()
+        self.floors = floors
         self.rooms: dict[str, Room] = {}
+        self._closing: set[asyncio.Task] = set()
         self.llm = llm  # swappable in tests
         self.tts = tts
         hub.on_internal = self._internal
@@ -197,14 +200,12 @@ class App:
         elif kind == "close":
             room = self.rooms.pop(session_id, None)
             if room:
-                asyncio.get_running_loop().create_task(room.close())
+                task = asyncio.get_running_loop().create_task(room.close())
+                self._closing.add(task)
+                task.add_done_callback(self._closing.discard)
 
 
 # ---------------------------------------------------------------- pipeline
-
-def _speaker(db: Database, pid: str) -> Row | None:
-    return db.one("SELECT * FROM participants WHERE id = ?", (pid,))
-
 
 async def handle_utterance(app: App, session_id: str, pid: str, turn_id: str, mode: str,
                            transcript: str) -> None:
@@ -222,7 +223,7 @@ async def handle_utterance(app: App, session_id: str, pid: str, turn_id: str, mo
     except IntegrityError:
         log.info("duplicate utterance %s/%s ignored", pid, turn_id)
         return
-    speaker = _speaker(app.db, pid)
+    speaker = app.db.one("SELECT * FROM participants WHERE id = ?", (pid,))
     if speaker is None:
         return
     if mode == "team" and not await _team_turn(app, room, speaker, turn_id, utterance_id, transcript):
@@ -243,7 +244,7 @@ async def _team_turn(app: App, room: Room, speaker: Row, turn_id: str, utterance
             try:
                 result = await app.llm.interpret_team(payload)
                 room.status(pid, "ai", True)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 log.exception("interpretation failed")
                 room.status(pid, "ai", False, str(e))
                 room.notice(pid, "Relay couldn't interpret that, so your update was not applied.")
@@ -253,6 +254,8 @@ async def _team_turn(app: App, room: Room, speaker: Row, turn_id: str, utterance
             try:
                 failures = _commit_team(app, speaker, turn_id, utterance_id, transcript, result)
                 break
+            except LookupError:  # the room was deleted (possibly on another instance) meanwhile
+                return False
             except VersionConflict:  # a manual action landed while the model was thinking
                 if attempt == 2:
                     room.notice(pid, "The request changed while you were speaking. Nothing was applied; please repeat.")
@@ -348,7 +351,7 @@ async def answer_question(app: App, room: Room, speaker: Row, utterance_id: str,
     try:
         ans = await app.llm.answer_question(payload, run_tool)
         room.status(pid, "ai", True)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.exception("question failed")
         room.status(pid, "ai", False, str(e))
         room.notice(pid, "Relay couldn't answer that right now.")
@@ -362,13 +365,16 @@ async def answer_question(app: App, room: Room, speaker: Row, utterance_id: str,
         "source_message_ids": [m for m in ans.source_message_ids if m in valid],
         "state_sequence": st["latest_sequence"], "created_at": now(), "shared_message_id": None,
     }
-    with app.db.tx() as tx:
-        tx.execute(
-            "INSERT INTO bot_exchanges (id, session_id, asker_id, question_transcript, answer_text,"
-            " source_message_ids, state_sequence, created_at) VALUES (?,?,?,?,?,?,?,?)",
-            (exchange["id"], session_id, pid, question, ans.text,
-             dumps(exchange["source_message_ids"]), exchange["state_sequence"], exchange["created_at"]))
-        tx.emit(session_id, "ask.answer", {"exchange": exchange}, visibility=pid)
+    try:
+        with app.db.tx() as tx:
+            tx.execute(
+                "INSERT INTO bot_exchanges (id, session_id, asker_id, question_transcript, answer_text,"
+                " source_message_ids, state_sequence, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (exchange["id"], session_id, pid, question, ans.text,
+                 dumps(exchange["source_message_ids"]), exchange["state_sequence"], exchange["created_at"]))
+            tx.emit(session_id, "ask.answer", {"exchange": exchange}, visibility=pid)
+    except LookupError:  # the room was deleted while the model was answering
+        return
     try:
         audio = base64.b64encode(await app.tts.synthesize(ans.text)).decode()
         room.send(ephemeral("ask.audio", {"exchange_id": exchange["id"], "audio": audio}), pid)
@@ -382,24 +388,33 @@ def share_answer(app: App, session_id: str, pid: str, exchange_id: str) -> dict:
                      (exchange_id, session_id, pid))
     if row is None:
         raise ActionError("not_found", "No such answer.")
-    if row["shared_message_id"]:
-        return state.serialize_message(
-            app.db, app.db.one("SELECT * FROM messages WHERE id = ?", (row["shared_message_id"],)))
-    message = {
-        "id": new_id("msg"), "utterance_id": None, "session_id": session_id, "participant_id": pid,
-        "turn_id": None, "original_transcript": None,
-        "summary": row["answer_text"], "request_ids": [], "timestamp": now(),
-        "kind": "shared_answer", "shared_answer_id": row["id"],
-        "sources": json.loads(row["source_message_ids"]), "generated_at": row["created_at"],
-    }
-    with app.db.tx() as tx:
-        tx.execute(
-            "INSERT INTO messages (id, session_id, participant_id, original_transcript, summary,"
-            " request_ids, timestamp, kind, shared_answer_id) VALUES (?,?,?,?,?,?,?,?,?)",
-            (message["id"], session_id, pid, None, message["summary"],
-             "[]", message["timestamp"], "shared_answer", row["id"]))
-        tx.execute("UPDATE bot_exchanges SET shared_message_id = ? WHERE id = ?", (message["id"], row["id"]))
-        tx.emit(session_id, "message.created", {"message": message})
-        tx.emit(session_id, "ask.shared", {"exchange_id": row["id"], "message_id": message["id"]},
-                visibility=pid)
-    return message
+    if not row["shared_message_id"]:
+        message = {
+            "id": new_id("msg"), "utterance_id": None, "session_id": session_id, "participant_id": pid,
+            "turn_id": None, "original_transcript": None,
+            "summary": row["answer_text"], "request_ids": [], "timestamp": now(),
+            "kind": "shared_answer", "shared_answer_id": row["id"],
+            "sources": json.loads(row["source_message_ids"]), "generated_at": row["created_at"],
+        }
+        try:
+            with app.db.tx() as tx:
+                # Claim the exchange first, so two concurrent shares (on any instances) post once.
+                claimed = tx.execute("UPDATE bot_exchanges SET shared_message_id = ?"
+                                     " WHERE id = ? AND shared_message_id IS NULL",
+                                     (message["id"], row["id"])).rowcount
+                if claimed:
+                    tx.execute(
+                        "INSERT INTO messages (id, session_id, participant_id, original_transcript, summary,"
+                        " request_ids, timestamp, kind, shared_answer_id) VALUES (?,?,?,?,?,?,?,?,?)",
+                        (message["id"], session_id, pid, None, message["summary"],
+                         "[]", message["timestamp"], "shared_answer", row["id"]))
+                    tx.emit(session_id, "message.created", {"message": message})
+                    tx.emit(session_id, "ask.shared", {"exchange_id": row["id"], "message_id": message["id"]},
+                            visibility=pid)
+        except LookupError:
+            raise ActionError("not_found", "This room no longer exists.") from None
+        if claimed:
+            return message
+        row = app.db.one("SELECT shared_message_id FROM bot_exchanges WHERE id = ?", (exchange_id,))
+    return state.serialize_message(
+        app.db, app.db.one("SELECT * FROM messages WHERE id = ?", (row["shared_message_id"],)))

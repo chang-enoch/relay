@@ -62,6 +62,9 @@ CORS_ORIGINS = [o for o in _env("RELAY_CORS_ORIGINS", "http://localhost:3000").s
 RETENTION_DAYS = int(_env("RELAY_RETENTION_DAYS", "7"))
 CLARIFICATION_TTL_SECONDS = int(_env("RELAY_CLARIFICATION_TTL", "300"))
 TURN_LEASE_SECONDS = float(_env("RELAY_TURN_LEASE", "5"))
+# Proxies in front of the app that append to X-Forwarded-For: 0 when run directly,
+# 1 behind nginx (docker compose), 2 behind CloudFront → ALB. Sets the join rate limit's key.
+TRUSTED_PROXY_HOPS = int(_env("RELAY_TRUSTED_PROXY_HOPS", "0"))
 
 
 # Which keys each provider needs. Drives the status pills and the startup warning.

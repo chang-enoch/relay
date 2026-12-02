@@ -9,9 +9,10 @@ import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from livekit import api
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 
@@ -26,6 +27,8 @@ from .turns import MemoryFloors, RedisFloors
 log = logging.getLogger("relay")
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 AUDIO_TAGS = {1: "team", 2: "ask"}
+WS_AUTH_TIMEOUT_S = 10
+PURGE_INTERVAL_S = 3600
 
 
 def hash_token(token: str) -> str:
@@ -46,13 +49,20 @@ class JoinBody(BaseModel):
 
 
 class RateLimiter:
+    """Sliding-window limit per key, in this process (so N instances allow up to N × limit)."""
+
     def __init__(self, limit: int, window: float):
         self.limit, self.window = limit, window
         self.hits: dict[str, deque] = defaultdict(deque)
+        self._swept = time.monotonic()
 
     def allow(self, key: str) -> bool:
-        q, t = self.hits[key], time.monotonic()
-        while q and q[0] < t - self.window:
+        t = time.monotonic()
+        if t - self._swept > self.window:  # forget idle keys, so memory stays bounded
+            self.hits = defaultdict(deque, {k: q for k, q in self.hits.items() if q[-1] > t - self.window})
+            self._swept = t
+        q = self.hits[key]
+        while q and q[0] <= t - self.window:
             q.popleft()
         if len(q) >= self.limit:
             return False
@@ -61,6 +71,14 @@ class RateLimiter:
 
 
 def client_key(request: Request) -> str:
+    """The caller's address. Each trusted proxy appends the address it saw to X-Forwarded-For,
+    so behind N of them the Nth entry from the right is the client. Entries further left came
+    from the client itself and can't be trusted."""
+    hops = config.TRUSTED_PROXY_HOPS
+    if hops:
+        chain = [a.strip() for a in request.headers.get("x-forwarded-for", "").split(",") if a.strip()]
+        if len(chain) >= hops:
+            return chain[-hops]
     return request.client.host if request.client else "?"
 
 
@@ -74,22 +92,34 @@ def create_app(database_url: str | None = None, redis_url: str | None = None) ->
     relay = App(db, hub, RedisFloors(redis) if redis else MemoryFloors())
     joins = RateLimiter(limit=20, window=60)
 
+    async def purge_periodically():
+        """Enforce retention while running, not just at startup (tasks can run for weeks).
+        Running it on every instance is harmless: the delete is idempotent."""
+        while True:
+            try:
+                purged = purge_expired(db, config.RETENTION_DAYS)
+                if purged:
+                    log.info("purged %d expired sessions", purged)
+            except Exception:
+                log.exception("retention purge failed")
+            await asyncio.sleep(PURGE_INTERVAL_S)
+
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         if not logging.getLogger().handlers:  # uvicorn only configures its own loggers
             logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
-        purged = purge_expired(db, config.RETENTION_DAYS)
-        if purged:
-            log.info("purged %d expired sessions", purged)
         missing = config.missing_keys()
         if missing:
             log.warning("Missing provider keys (set them in backend/.env): %s", ", ".join(missing))
         log.info("database: %s; fan-out: %s", "postgres" if db.postgres else "sqlite",
                  f"redis (instance {hub.instance})" if redis else "in-process")
         await hub.start()
+        purger = asyncio.create_task(purge_periodically())
         try:
             yield
         finally:
+            purger.cancel()
+            await asyncio.gather(purger, return_exceptions=True)
             await hub.stop()
             if redis:
                 await redis.aclose()
@@ -124,7 +154,8 @@ def create_app(database_url: str | None = None, redis_url: str | None = None) ->
 
     @app.get("/health")
     async def health():
-        return {"ok": True, "providers": config.provider_status(), "llm_provider": config.LLM_PROVIDER, "model": config.LLM_MODEL}
+        return {"ok": True, "providers": config.provider_status(), "llm_provider": config.LLM_PROVIDER,
+                "model": config.LLM_MODEL}
 
     @app.post("/sessions")
     async def create_session(body: CreateBody, request: Request):
@@ -161,8 +192,6 @@ def create_app(database_url: str | None = None, redis_url: str | None = None) ->
     async def audio_token(session_id: str, actor: Actor = Depends(auth)):
         if not config.provider_status()["audio"]:
             raise HTTPException(503, "LiveKit is not configured on the server.")
-        from livekit import api
-
         token = (api.AccessToken(config.LIVEKIT_API_KEY, config.LIVEKIT_API_SECRET)
                  .with_identity(actor.id).with_name(actor.name)
                  .with_grants(api.VideoGrants(room_join=True, room=session_id, can_publish=True,
@@ -207,8 +236,9 @@ def create_app(database_url: str | None = None, redis_url: str | None = None) ->
                       (session_id, after, actor.id))
         return {"events": [row_dict(r, ("payload",)) for r in rows]}
 
-    # Manual actions don't take the room lock: execute() is synchronous, so it can't interleave
-    # with another commit, and a voice turn mid-interpretation retries on a version conflict.
+    # Manual actions don't take the room lock. Concurrent writers (a voice turn, or an action on
+    # another instance) are kept apart by each request's version: whoever commits second gets a
+    # version conflict, and a voice turn retries once.
     @app.post("/sessions/{session_id}/actions")
     async def actions(session_id: str, body: dict, actor: Actor = Depends(auth)):
         with db.tx() as tx:
@@ -232,13 +262,29 @@ def create_app(database_url: str | None = None, redis_url: str | None = None) ->
         hub.close_session(session_id)
         return {"ok": True}
 
-    @app.websocket("/sessions/{session_id}/stream")
-    async def stream(ws: WebSocket, session_id: str, token: str = Query(default="")):
-        await ws.accept()  # accept first: a close before accept never reaches the browser's code
+    async def authenticate(ws: WebSocket, session_id: str) -> Actor | None:
+        """The first frame must be {"type": "auth", "token": ...}. The token travels in a frame
+        rather than the URL, where server and proxy logs would record it."""
         try:
-            actor = await auth(session_id, f"Bearer {token}")
-        except HTTPException:
-            await ws.close(code=4401)  # the client stops reconnecting on this code
+            first = await asyncio.wait_for(ws.receive_json(), WS_AUTH_TIMEOUT_S)
+        except WebSocketDisconnect:
+            return None
+        except (TimeoutError, ValueError, KeyError):  # too slow, not JSON, or a binary frame
+            first = None
+        token = first.get("token") if isinstance(first, dict) and first.get("type") == "auth" else None
+        if isinstance(token, str):
+            try:
+                return await auth(session_id, f"Bearer {token}")
+            except HTTPException:
+                pass
+        await ws.close(code=4401)  # the client stops reconnecting on this code
+        return None
+
+    @app.websocket("/sessions/{session_id}/stream")
+    async def stream(ws: WebSocket, session_id: str):
+        await ws.accept()  # accept first: a close before accept never reaches the browser's code
+        actor = await authenticate(ws, session_id)
+        if actor is None:
             return
         room = relay.room(session_id)
         conn = Connection(session_id, actor.id)
@@ -286,13 +332,21 @@ def create_app(database_url: str | None = None, redis_url: str | None = None) ->
             pass
         finally:
             send_task.cancel()
-            await hub.remove(conn)
-            if actor.id not in await hub.connected_ids(session_id):
-                db.execute(
-                    "UPDATE participants SET last_seen_sequence ="
-                    " (SELECT event_seq FROM sessions WHERE id = ?) WHERE id = ?", (session_id, actor.id))
-                hub.send(session_id, ephemeral("presence", {"participant_id": actor.id, "online": False}))
-                room.disconnected(actor.id)
+            # Shielded: if this handler is itself being cancelled (shutdown, client teardown),
+            # the cleanup still runs to the end instead of stopping at its first await.
+            await asyncio.shield(left(room, conn, actor))
+            await asyncio.gather(send_task, return_exceptions=True)
+
+    async def left(room, conn: Connection, actor: Actor) -> None:
+        """A socket closed: update presence, and start the turn lease if that was their last one."""
+        session_id = conn.session_id
+        await hub.remove(conn)
+        if actor.id not in await hub.connected_ids(session_id):
+            db.execute(
+                "UPDATE participants SET last_seen_sequence ="
+                " (SELECT event_seq FROM sessions WHERE id = ?) WHERE id = ?", (session_id, actor.id))
+            hub.send(session_id, ephemeral("presence", {"participant_id": actor.id, "online": False}))
+            room.disconnected(actor.id)
 
     return app
 

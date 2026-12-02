@@ -119,9 +119,11 @@ def test_anthropic_refusal_fails_the_call(monkeypatch):
 
 def test_anthropic_fallbacks_only_on_models_that_support_them(monkeypatch):
     for model, expect in [("claude-opus-5-5", True), ("claude-haiku-5-5", False)]:
-        rec = Recorder([NS(stop_reason="tool_use", content=[NS(type="tool_use", id="t", name="record_message",
-                                                                input={"classification": "team_message", "summary": ""})])])
-        monkeypatch.setattr(llm, "_provider", Anthropic(client=NS(beta=NS(messages=NS(create=rec))), model=model))
+        record = NS(type="tool_use", id="t", name="record_message",
+                    input={"classification": "team_message", "summary": ""})
+        rec = Recorder([NS(stop_reason="tool_use", content=[record])])
+        client = NS(beta=NS(messages=NS(create=rec)))
+        monkeypatch.setattr(llm, "_provider", Anthropic(client=client, model=model))
         asyncio.run(llm.interpret_team("{}"))
         assert ("fallbacks" in rec.requests[0]) is expect
 

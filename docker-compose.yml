@@ -15,6 +15,7 @@ x-api: &api
     DATABASE_URL: postgresql://relay:relay@postgres:5432/relay
     REDIS_URL: redis://redis:6379/0
     RELAY_CORS_ORIGINS: http://localhost:8080
+    RELAY_TRUSTED_PROXY_HOPS: "1" # nginx
   depends_on:
     postgres:
       condition: service_healthy

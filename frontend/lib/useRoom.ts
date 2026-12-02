@@ -2,7 +2,7 @@
 // Room state: snapshot + live events over the websocket, with reconnect that reloads
 // missed events after the last sequence. Also owns push-to-talk and Ask Relay playback.
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
-import { api, Creds, wsUrl } from "./api";
+import { api, ApiError, Creds, wsUrl } from "./api";
 import { joinLiveKit, AudioState, LiveKitSession } from "./livekit";
 import { FRAME_MS, Mic, startMic } from "./mic";
 import type { Clarification, ComponentState, Exchange, Message, Participant, Req, RequestEvent, ServerEvent, Snapshot, TurnState } from "./types";
@@ -12,6 +12,8 @@ const TAG: Record<Mode, number> = { team: 1, ask: 2 };
 const PREROLL_MS = 300; // audio kept from just before the press, so the first word isn't clipped
 const TAIL_MS = 300; // keep capturing briefly after release, so the last word isn't clipped
 const MAX_PENDING_FRAMES = (10_000 / FRAME_MS) | 0; // cap buffering while waiting for a turn
+const LEVEL_EVERY_MS = 100; // mic meter refresh: often enough to look live, rare enough not to re-render the room 50×/s
+const EVENTS_PAGE = 1000; // the backend's page size for /events
 
 export interface Notice { id: number; text: string }
 
@@ -182,6 +184,8 @@ export function useRoom(creds: Creds | null) {
   const credsRef = useRef<Creds | null>(creds);
   const replaying = useRef(false);
   const replayAgain = useRef(false);
+  const levelAt = useRef(0);
+  const tail = useRef<Record<Mode, ReturnType<typeof setTimeout> | null>>({ team: null, ask: null });
   useEffect(() => { credsRef.current = creds; }, [creds]);
 
   useEffect(() => {
@@ -226,6 +230,7 @@ export function useRoom(creds: Creds | null) {
     if (replaying.current) { replayAgain.current = true; return; }
     replaying.current = true;
     try {
+      let full: boolean;
       do {
         replayAgain.current = false;
         const { events } = await api<{ events: ServerEvent[] }>(
@@ -234,10 +239,11 @@ export function useRoom(creds: Creds | null) {
           dispatch({ t: "event", e });
           if (e.sequence) seqRef.current = Math.max(seqRef.current, e.sequence);
         }
-      } while (replayAgain.current);
+        full = events.length === EVENTS_PAGE; // more pages after a long absence
+      } while (replayAgain.current || full);
     } catch (err) {
       // A 401 means the room is gone: let the caller close it. Otherwise the next event or reconnect retries.
-      if ((err as { status?: number }).status === 401) throw err;
+      if (err instanceof ApiError && err.status === 401) throw err;
     } finally {
       replaying.current = false;
     }
@@ -280,7 +286,7 @@ export function useRoom(creds: Creds | null) {
     if (e.type === "turn.ended") {
       const mode = e.payload.mode as "team" | "ask";
       capture.current[mode] = false;
-      if (mode === "team") { setTalk("idle"); lk.current?.track.mute(); } else setAsking("idle");
+      if (mode === "team") { setTalk("idle"); setMicLevel(0); lk.current?.track.mute(); } else setAsking("idle");
     }
     if (e.type === "ask.audio") {
       // Ask Relay answers speak automatically, but never over a teammate.
@@ -301,26 +307,32 @@ export function useRoom(creds: Creds | null) {
     let loaded = false;
 
     const connect = async () => {
-      try {
-        if (!loaded) {
+      if (!loaded) {
+        try {
           const snap = await api<Snapshot>(`/sessions/${creds.session_id}/snapshot`, { token: creds.token });
           dispatch({ t: "snapshot", snap });
           seqRef.current = snap.latest_sequence;
           loaded = true;
-        } else {
-          await replay();
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) { dispatch({ t: "event", e: { type: "session.closed", payload: {}, ephemeral: true } }); return; }
+          // Anything else (network, 5xx): try again later. No socket until there's a snapshot,
+          // since events arriving before it would be dropped.
+          if (!stopped) retry = setTimeout(connect, Math.min(8000, 500 * 2 ** attempt++));
+          return;
         }
-      } catch (err) {
-        if ((err as { status?: number }).status === 401) { dispatch({ t: "event", e: { type: "session.closed", payload: {}, ephemeral: true } }); return; }
       }
       if (stopped) return; // effect was cleaned up while we were loading
-      const sock = new WebSocket(`${wsUrl()}/sessions/${creds.session_id}/stream?token=${encodeURIComponent(creds.token)}`);
+      const sock = new WebSocket(`${wsUrl()}/sessions/${creds.session_id}/stream`);
       sock.binaryType = "arraybuffer";
       ws.current = sock;
       sock.onopen = () => {
+        // The token goes in the first frame, not the URL, so no log ever records it.
+        sock.send(JSON.stringify({ type: "auth", token: creds.token }));
         attempt = 0;
         setConnected(true);
-        replay().catch(() => {}); // catch anything committed between the snapshot and this socket opening
+        // Catch up on anything missed before this socket opened (after the snapshot, or while
+        // disconnected). A deleted room closes the socket with 4401 instead.
+        replay().catch(() => {});
       };
       sock.onmessage = (m) => { if (typeof m.data === "string") handle(JSON.parse(m.data)); };
       sock.onclose = (ev) => {
@@ -343,7 +355,10 @@ export function useRoom(creds: Creds | null) {
     try {
       player.current = player.current ?? new Audio(); // unlock playback with this gesture
       mic.current = await startMic((pcm, level) => {
-        setMicLevel(level);
+        if (capture.current.team && performance.now() - levelAt.current >= LEVEL_EVERY_MS) {
+          levelAt.current = performance.now();
+          setMicLevel(level); // only the talk button shows it, and only while talking
+        }
         preroll.current.push(pcm);
         if (preroll.current.length > PREROLL_MS / FRAME_MS) preroll.current.shift();
         for (const mode of ["team", "ask"] as const) {
@@ -367,17 +382,28 @@ export function useRoom(creds: Creds | null) {
   useEffect(() => () => { mic.current?.stop(); lk.current?.room.disconnect(); }, []);
 
   // ---------------------------------------------------------------- talk controls
-  const begin = useCallback((mode: Mode) => {
+  // Returns true if this press resumed a turn still in its release tail.
+  const begin = useCallback((mode: Mode): boolean => {
     holding.current[mode] = true;
+    const t = tail.current[mode];
+    if (t) {
+      // Pressed again within TAIL_MS of letting go: we still hold the turn, so keep it
+      // rather than request a new one the server would ignore (we're still the speaker).
+      clearTimeout(t);
+      tail.current[mode] = null;
+      return true;
+    }
     pending.current[mode] = [...preroll.current];
     send({ type: "turn.request", mode });
+    return false;
   }, [send]);
 
   const end = useCallback((mode: Mode) => {
     holding.current[mode] = false;
     if (capture.current[mode]) {
       // Keep streaming a moment so a word cut off by the release still reaches transcription.
-      setTimeout(() => {
+      tail.current[mode] = setTimeout(() => {
+        tail.current[mode] = null;
         capture.current[mode] = false;
         if (mode === "team") lk.current?.track.mute();
         send({ type: "turn.release", mode });
@@ -391,8 +417,7 @@ export function useRoom(creds: Creds | null) {
 
   const pressTalk = useCallback(() => {
     if (holding.current.team || !micReady) return;
-    setTalk("waiting");
-    begin("team");
+    setTalk(begin("team") ? "talking" : "waiting");
   }, [micReady, begin]);
 
   const releaseTalk = useCallback(() => {
@@ -404,9 +429,8 @@ export function useRoom(creds: Creds | null) {
   const toggleAsk = useCallback(() => {
     if (!micReady) return;
     if (!holding.current.ask) {
-      setAsking("waiting");
       dispatch({ t: "openExchange", id: "new" });
-      begin("ask");
+      setAsking(begin("ask") ? "talking" : "waiting");
     } else {
       end("ask");
       setAsking("idle");

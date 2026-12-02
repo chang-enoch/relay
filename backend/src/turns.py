@@ -123,7 +123,7 @@ class RedisFloors:
     def _key(session_id: str) -> str:
         return f"relay:floor:{session_id}"
 
-    async def _load(self, session_id: str) -> Floor:
+    async def get(self, session_id: str) -> Floor:
         key = self._key(session_id)
         raw, alive = await self.redis.mget(key, f"{key}:alive")
         floor = Floor.loads(raw)
@@ -131,14 +131,11 @@ class RedisFloors:
             floor.speaker = None  # the speaker's instance stopped refreshing: free the floor
         return floor
 
-    async def get(self, session_id: str) -> Floor:
-        return await self._load(session_id)
-
     async def update(self, session_id: str, change: Change) -> tuple[Any, dict]:
         key = self._key(session_id)
         async with self.redis.lock(f"{key}:lock", timeout=FLOOR_LOCK_TIMEOUT_S,
                                    blocking_timeout=FLOOR_LOCK_TIMEOUT_S):
-            floor = await self._load(session_id)
+            floor = await self.get(session_id)
             before = floor.speaker
             result = change(floor)
             async with self.redis.pipeline(transaction=True) as pipe:

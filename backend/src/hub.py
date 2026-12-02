@@ -88,9 +88,6 @@ class Hub:
         members = await self.redis.zrangebyscore(self._presence_key(session_id), time.time(), "+inf")
         return local | {m.decode().split("|", 1)[0] for m in members}
 
-    def local_ids(self, session_id: str) -> set[str]:
-        return {c.participant_id for c in self.rooms.get(session_id, ())}
-
     # ------------------------------------------------------------ sending
     def publish(self, events: list[dict]) -> None:
         for event in events:
@@ -140,7 +137,7 @@ class Hub:
                 try:
                     await self.redis.publish(channel, payload)
                     break
-                except Exception:  # noqa: BLE001
+                except Exception:
                     log.exception("publish to %s failed (attempt %d)", channel, attempt + 1)
                     await asyncio.sleep(0.2 * (attempt + 1))
 
@@ -154,17 +151,17 @@ class Hub:
                     data = json.loads(msg["data"])
                     try:
                         self._deliver(session_id, data["m"], data["to"])
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         log.exception("delivery failed")
             except asyncio.CancelledError:
                 await pubsub.aclose()
                 raise
-            except Exception:  # noqa: BLE001  (connection lost: resubscribe and carry on)
+            except Exception:
                 log.exception("subscription lost; resubscribing")
                 await asyncio.sleep(1)
                 try:
                     await pubsub.psubscribe(f"{CHANNEL_PREFIX}*")
-                except Exception:  # noqa: BLE001
+                except Exception:
                     log.exception("resubscribe failed")
 
     async def _heartbeat(self) -> None:
@@ -180,5 +177,5 @@ class Hub:
                         pipe.zremrangebyscore(key, "-inf", time.time())
                         pipe.expire(key, int(PRESENCE_TTL_S * 4))
                     await pipe.execute()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 log.exception("presence heartbeat failed")

@@ -42,15 +42,6 @@ Postgres, Redis, **two backend replicas** and the static frontend behind nginx, 
 pages and spreads API and websocket traffic round-robin over the replicas — the same layout as
 CloudFront → ALB → ECS tasks in AWS. Keys still come from `backend/.env`.
 
-### Tests
-
-```bash
-cd backend && uv run pytest                      # SQLite, single process
-docker compose up -d postgres redis              # then the same suite on Postgres + Redis,
-RELAY_TEST_DATABASE_URL=postgresql://relay:relay@localhost:5432/relay \
-RELAY_TEST_REDIS_URL=redis://localhost:6379/15 uv run pytest
-```
-
 ## Deploy to AWS
 
 ```
@@ -103,16 +94,25 @@ the other. Enable the microphone, then hold **Hold to talk** (or Space):
   `get_updates_since`), and the answer is spoken to the asker through ElevenLabs. Private exchanges
   never enter shared state, prompts, snapshots or replay.
 
-Deliberate simplifications for a demo: single backend process with a per-room lock; mic audio reaches
-the backend over the app websocket rather than a server-side LiveKit worker; spoken answers are played by
-the asker's browser rather than published as a LiveKit track; data older than 7 days is purged at startup.
+Deliberate simplifications for a demo:
+- Mic audio reaches the backend over the app websocket rather than a server-side LiveKit worker, and
+  spoken answers are played by the asker's browser rather than published as a LiveKit track.
+- Database calls are synchronous (one connection per instance) and briefly block the event loop.
+  That's fine at this scale; a busier deployment would use an async driver and a connection pool.
+- The join rate limit (20 per minute per client address) is counted per instance.
+- Data older than 7 days is purged hourly by every instance (the delete is idempotent).
 
 ## Tests
 
 ```bash
-cd backend && uv run pytest
+cd backend
+uv run ruff check . && uv run pytest              # SQLite, single process
+docker compose up -d postgres redis               # then the same suite on Postgres + Redis,
+RELAY_TEST_DATABASE_URL=postgresql://relay:relay@localhost:5432/relay \
+RELAY_TEST_REDIS_URL=redis://localhost:6379/15 uv run pytest
 ```
 
-Covers lifecycle transitions, permissions, version conflicts, idempotency, duplicate utterances,
-invalid proposals, AI failure, clarifications, read-only questions, private-exchange isolation,
-speaking turns and room access (with a stubbed LLM).
+Covers lifecycle transitions, permissions, version conflicts (including a write that loses a race
+to another instance), idempotency, duplicate utterances, invalid proposals, AI failure,
+clarifications, read-only questions, private-exchange isolation, speaking turns and their lease,
+room access, and two instances sharing a room through Redis (with a stubbed LLM).

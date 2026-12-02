@@ -22,18 +22,25 @@ resource "aws_cloudfront_origin_access_control" "web" {
   signing_protocol                  = "sigv4"
 }
 
-# Only this distribution may read the bucket.
+# Only this distribution may read the bucket. ListBucket lets S3 answer a missing page with
+# 404 rather than 403, so no distribution-wide error mapping is needed (one would also rewrite
+# the API's own 403 and 404 JSON responses).
 resource "aws_s3_bucket_policy" "web" {
   bucket = aws_s3_bucket.web.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "cloudfront.amazonaws.com" }
-      Action    = "s3:GetObject"
-      Resource  = "${aws_s3_bucket.web.arn}/*"
-      Condition = { StringEquals = { "AWS:SourceArn" = aws_cloudfront_distribution.main.arn } }
-    }]
+    Statement = [
+      for s in [
+        { action = "s3:GetObject", resource = "${aws_s3_bucket.web.arn}/*" },
+        { action = "s3:ListBucket", resource = aws_s3_bucket.web.arn },
+        ] : {
+        Effect    = "Allow"
+        Principal = { Service = "cloudfront.amazonaws.com" }
+        Action    = s.action
+        Resource  = s.resource
+        Condition = { StringEquals = { "AWS:SourceArn" = aws_cloudfront_distribution.main.arn } }
+      }
+    ]
   })
   depends_on = [aws_s3_bucket_public_access_block.web]
 }
@@ -126,12 +133,6 @@ resource "aws_cloudfront_distribution" "main" {
       origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer_except_host.id
       compress                 = false
     }
-  }
-
-  custom_error_response {
-    error_code         = 403 # S3 answers 403 for a missing key
-    response_code      = 404
-    response_page_path = "/404.html"
   }
 
   restrictions {

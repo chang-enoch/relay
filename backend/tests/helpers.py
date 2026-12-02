@@ -1,6 +1,7 @@
 """Small helpers so tests read as the scenario they check."""
 
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import count
 
@@ -54,3 +55,31 @@ def redis_or_skip() -> str:
     if not url:
         pytest.skip("set RELAY_TEST_REDIS_URL to run the Redis tests")
     return url
+
+
+@contextmanager
+def stream(client: TestClient, session_id: str, token: str):
+    """The room websocket, authenticated the way the browser does it (first frame)."""
+    with client.websocket_connect(f"/sessions/{session_id}/stream") as ws:
+        ws.send_json({"type": "auth", "token": token})
+        yield ws
+
+
+def receive_until(ws, type_: str, limit: int = 50) -> dict:
+    for _ in range(limit):
+        msg = ws.receive_json()
+        if msg.get("type") == type_:
+            return msg
+    raise AssertionError(f"no {type_} message")
+
+
+class FakeSTT:
+    """Stands in for Deepgram when a test takes a speaking turn."""
+
+    def __init__(self, on_interim):
+        self.error = None
+
+    async def start(self): pass
+    async def send(self, pcm): pass
+    async def finish(self): return ""
+    async def abort(self): pass

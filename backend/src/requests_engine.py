@@ -27,7 +27,7 @@ REQUEST_ACTIONS = (
     "report_progress", "complete", "cancel", "reassign",
 )
 PARTICIPANT_ACTIONS = ("update_profile", "set_permissions")
-ALL_PERMISSIONS = ("manage_requests", "manage_room", "delete_session")
+ALL_PERMISSIONS = ("manage_requests", "delete_session")
 
 
 class ActionError(Exception):
@@ -105,7 +105,18 @@ def _participant(tx: Tx, session_id: str, pid: str | None) -> dict | None:
     return dict(row)
 
 
+def _text(value, field: str) -> str | None:
+    """A free-text field from the client or the model: stripped, None if empty."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ActionError("invalid", f"{field} must be text")
+    return value.strip() or None
+
+
 def _clean_details(raw: dict | None) -> dict:
+    if raw is not None and not isinstance(raw, dict):
+        raise ActionError("invalid", "changes must be an object")
     out = {}
     for k in DETAIL_FIELDS:
         v = (raw or {}).get(k)
@@ -171,7 +182,7 @@ def _request_action(tx: Tx, actor: Actor, kind: str, a: dict, ctx: Context) -> d
     elif kind == "reassign":
         need(is_requester or manager, "reassign")
         assignee = _participant(tx, actor.session_id, a.get("assignee_id"))
-        target_role = (a.get("target_role") or "").strip() or None
+        target_role = _text(a.get("target_role"), "target_role")
         if assignee is None and target_role is None:
             raise ActionError("invalid", "Give a new assignee or target role.")
         new_assignee = assignee["id"] if assignee else None
@@ -214,8 +225,7 @@ def _request_action(tx: Tx, actor: Actor, kind: str, a: dict, ctx: Context) -> d
     elif kind == "complete":
         need(is_assignee or manager, "complete")
         to("completed")
-        if a.get("note"):
-            after["details"]["notes"] = str(a["note"]).strip()
+        after["details"].update(_clean_details({"notes": a.get("note")}))
 
     elif kind == "cancel":
         need(is_requester or manager, "cancel")
@@ -226,7 +236,7 @@ def _request_action(tx: Tx, actor: Actor, kind: str, a: dict, ctx: Context) -> d
     after["updated_at"] = ts
     if after["status"] in TERMINAL:
         after["closed_at"] = ts
-    tx.execute(
+    updated = tx.execute(
         "UPDATE requests SET assignee_id=?, target_role=?, details=?, status=?, version=?,"
         " instruction_revision=?, accepted_revision=?, updated_at=?, closed_at=?"
         " WHERE id=? AND version=?",
@@ -234,6 +244,10 @@ def _request_action(tx: Tx, actor: Actor, kind: str, a: dict, ctx: Context) -> d
          after["version"], after["instruction_revision"], after["accepted_revision"], ts,
          after.get("closed_at"), req["id"], before["version"]),
     )
+    if updated.rowcount != 1:
+        # Another writer (possibly on another instance) committed a new version between our
+        # read and this update: the version check is what keeps concurrent writers apart.
+        raise VersionConflict()
     return _finish(tx, actor, ctx, kind, before, after)
 
 
@@ -265,7 +279,7 @@ def _create(tx: Tx, actor: Actor, a: dict, ctx: Context) -> dict:
     if not details.get("description"):
         raise ActionError("invalid", "A request needs a description.")
     assignee = _participant(tx, actor.session_id, a.get("assignee_id"))
-    target_role = (a.get("target_role") or "").strip() or (assignee["role"] if assignee else None)
+    target_role = _text(a.get("target_role"), "target_role") or (assignee["role"] if assignee else None)
     ts = now()
     req = {
         "id": new_id("req"),
@@ -312,25 +326,22 @@ def _finish(tx: Tx, actor: Actor, ctx: Context, kind: str, before: dict | None,
 
 
 def _link_message(tx: Tx, message_id: str, request_id: str) -> None:
-    row = tx.one("SELECT request_ids FROM messages WHERE id = ?", (message_id,))
+    row = tx.one("SELECT session_id, request_ids FROM messages WHERE id = ?", (message_id,))
     if row is None:
         return
     ids = json.loads(row["request_ids"])
     if request_id not in ids:
         ids.append(request_id)
         tx.execute("UPDATE messages SET request_ids = ? WHERE id = ?", (dumps(ids), message_id))
-        tx.emit(tx.one("SELECT session_id FROM messages WHERE id = ?", (message_id,))[0],
-                "message.linked", {"message_id": message_id, "request_ids": ids})
+        tx.emit(row["session_id"], "message.linked", {"message_id": message_id, "request_ids": ids})
 
 
 # ---------------------------------------------------------------- participants
 
 def _participant_action(tx: Tx, actor: Actor, kind: str, a: dict) -> dict:
     if kind == "update_profile":
-        name = (a.get("name") or actor.name).strip()[:60]
-        role = (a.get("role") or actor.role).strip()[:60]
-        if not name or not role:
-            raise ActionError("invalid", "Name and role cannot be empty.")
+        name = (_text(a.get("name"), "name") or actor.name)[:60]
+        role = (_text(a.get("role"), "role") or actor.role)[:60]
         tx.execute("UPDATE participants SET display_name = ?, role = ? WHERE id = ?",
                    (name, role, actor.id))
         target_id = actor.id

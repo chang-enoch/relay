@@ -130,10 +130,58 @@ resource "aws_iam_role" "github_deploy" {
   })
 }
 
-# Everything the app stack touches except IAM...
-resource "aws_iam_role_policy_attachment" "github_power_user" {
-  role       = aws_iam_role.github_deploy.name
-  policy_arn = "arn:aws:iam::aws:policy/PowerUserAccess"
+locals {
+  account_id = data.aws_caller_identity.current.account_id
+}
+
+# The services the app stack is built from, and nothing else: regional ones only in the
+# stack's region; S3, secrets and the image repository only under relay names...
+resource "aws_iam_role_policy" "github_services" {
+  name = "deploy-relay-app-stack"
+  role = aws_iam_role.github_deploy.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "AppStackServices"
+        Effect = "Allow"
+        Action = ["ec2:*", "ecs:*", "elasticloadbalancing:*", "rds:*", "elasticache:*", "logs:*",
+        "cloudwatch:*", "sns:*"]
+        Resource  = "*"
+        Condition = { StringEquals = { "aws:RequestedRegion" = var.region } }
+      },
+      {
+        Sid      = "CloudFront" # global: no region to pin
+        Effect   = "Allow"
+        Action   = "cloudfront:*"
+        Resource = "*"
+      },
+      {
+        Sid      = "Buckets" # the Terraform state and the frontend
+        Effect   = "Allow"
+        Action   = "s3:*"
+        Resource = ["arn:aws:s3:::relay-*", "arn:aws:s3:::relay-*/*"]
+      },
+      {
+        Sid      = "Secrets"
+        Effect   = "Allow"
+        Action   = "secretsmanager:*"
+        Resource = "arn:aws:secretsmanager:${var.region}:${local.account_id}:secret:relay/*"
+      },
+      {
+        Sid      = "EcrLogin"
+        Effect   = "Allow"
+        Action   = "ecr:GetAuthorizationToken"
+        Resource = "*"
+      },
+      {
+        Sid      = "EcrPush"
+        Effect   = "Allow"
+        Action   = "ecr:*"
+        Resource = aws_ecr_repository.api.arn
+      },
+    ]
+  })
 }
 
 # ...and, for IAM, only the app stack's two relay-ecs-* roles (the deploy role can't edit
@@ -152,22 +200,28 @@ resource "aws_iam_role_policy" "github_iam" {
           "iam:UpdateAssumeRolePolicy", "iam:PutRolePolicy", "iam:DeleteRolePolicy", "iam:GetRolePolicy",
           "iam:ListRolePolicies", "iam:ListAttachedRolePolicies", "iam:ListInstanceProfilesForRole", "iam:PassRole",
         ]
-        Resource = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/relay-ecs-*"
+        Resource = "arn:aws:iam::${local.account_id}:role/relay-ecs-*"
       },
       {
         Sid      = "EcsRolePolicies"
         Effect   = "Allow"
         Action   = ["iam:AttachRolePolicy", "iam:DetachRolePolicy"]
-        Resource = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/relay-ecs-*"
+        Resource = "arn:aws:iam::${local.account_id}:role/relay-ecs-*"
         Condition = {
           ArnEquals = { "iam:PolicyARN" = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy" }
         }
       },
       {
-        Sid      = "ServiceLinkedRoles"
+        Sid      = "ServiceLinkedRoles" # created on first use of each service in an account
         Effect   = "Allow"
         Action   = "iam:CreateServiceLinkedRole"
         Resource = "*"
+        Condition = {
+          StringEquals = { "iam:AWSServiceName" = [
+            "ecs.amazonaws.com", "elasticloadbalancing.amazonaws.com", "rds.amazonaws.com",
+            "elasticache.amazonaws.com",
+          ] }
+        }
       },
     ]
   })

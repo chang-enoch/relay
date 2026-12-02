@@ -55,19 +55,19 @@ class Row(dict):
 
 def _row_factory(cursor: psycopg.Cursor):
     names = [c.name for c in cursor.description or ()]
-    return lambda values: Row(zip(names, values))
+    return lambda values: Row(zip(names, values, strict=True))
 
 
 class PostgresConnection:
     """The slice of the sqlite3.Connection API the app uses, over psycopg."""
 
-    def __init__(self, url: str, **kwargs):
-        self.url, self.kwargs = url, kwargs
+    def __init__(self, url: str):
+        self.url = url
         self._conn = self._open()
 
     def _open(self) -> psycopg.Connection:
         # Autocommit, so transactions are exactly the BEGIN/COMMIT the app issues.
-        return psycopg.connect(self.url, autocommit=True, row_factory=_row_factory, **self.kwargs)
+        return psycopg.connect(self.url, autocommit=True, row_factory=_row_factory)
 
     def ensure(self) -> None:
         """Reconnect if the server dropped us (a failover or restart), outside a transaction."""
@@ -78,9 +78,9 @@ class PostgresConnection:
         return self._conn.execute(sql.replace("%", "%%").replace("?", "%s"), params)
 
 
-def connect(url: str, **pg_kwargs) -> sqlite3.Connection | PostgresConnection:
+def connect(url: str) -> sqlite3.Connection | PostgresConnection:
     if is_postgres(url):
-        conn = PostgresConnection(url, **pg_kwargs)
+        conn = PostgresConnection(url)
         conn.execute("SELECT pg_advisory_lock(?)", (MIGRATION_LOCK,))
         try:
             migrate(conn)
@@ -164,10 +164,10 @@ class Tx:
 class Database:
     """`url` is a SQLite file path or a postgresql:// URL."""
 
-    def __init__(self, url: str, publish: Callable[[list[dict]], None] | None = None, **pg_kwargs):
+    def __init__(self, url: str, publish: Callable[[list[dict]], None]):
         self.postgres = is_postgres(url)
-        self.conn = connect(url, **pg_kwargs)
-        self.publish = publish or (lambda events: None)
+        self.conn = connect(url)
+        self.publish = publish
 
     def _ready(self):
         if self.postgres:

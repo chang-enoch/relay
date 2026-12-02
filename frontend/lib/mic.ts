@@ -41,9 +41,7 @@ registerProcessor("pcm16", Pcm16);
 `;
 
 export interface Mic {
-  stream: MediaStream;
   track: MediaStreamTrack;
-  ctx: AudioContext;
   stop: () => void;
 }
 
@@ -69,9 +67,7 @@ export async function startMic(onFrame: (pcm: ArrayBuffer, level: number) => voi
   if (ctx.state === "suspended") await ctx.resume();
   const track = stream.getAudioTracks()[0];
   return {
-    stream,
     track,
-    ctx,
     stop: () => {
       node.disconnect();
       source.disconnect();

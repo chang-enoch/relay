@@ -19,12 +19,12 @@ os.environ["RELAY_DB"] = os.path.join(tempfile.mkdtemp(prefix="relay-tests-"), "
 os.environ["DATABASE_URL"] = ""
 os.environ["REDIS_URL"] = ""
 
-import pytest  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
+import pytest
+from fastapi.testclient import TestClient
 
-from helpers import Env  # noqa: E402
-from src import llm as real_llm  # noqa: E402
-from src.main import create_app  # noqa: E402
+from helpers import Env
+from src import llm as real_llm
+from src.main import create_app
 
 
 class StubLLM:

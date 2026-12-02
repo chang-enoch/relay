@@ -20,7 +20,6 @@ RUN useradd --system --uid 10001 relay
 USER relay
 
 EXPOSE 8000
-# --proxy-headers: behind a load balancer, take the client address from X-Forwarded-For
-# (the join rate limiter keys on it).
-CMD ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000", \
-     "--proxy-headers", "--forwarded-allow-ips", "*"]
+# Client addresses come from X-Forwarded-For via RELAY_TRUSTED_PROXY_HOPS (see config.py),
+# not uvicorn's --proxy-headers, which would trust whatever the client put there.
+CMD ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]

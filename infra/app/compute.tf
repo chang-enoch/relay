@@ -155,6 +155,7 @@ resource "aws_ecs_task_definition" "api" {
       { name = "PGDATABASE", value = aws_db_instance.main.db_name },
       { name = "PGSSLMODE", value = "require" },
       { name = "REDIS_URL", value = "rediss://${aws_elasticache_replication_group.main.primary_endpoint_address}:6379/0" },
+      { name = "RELAY_TRUSTED_PROXY_HOPS", value = "2" }, # CloudFront, then the ALB
     ]
 
     secrets = concat(

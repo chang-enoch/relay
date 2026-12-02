@@ -28,8 +28,23 @@ package = false  # an app, not a library: run with `uv run uvicorn src.main:app`
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "ruff>=0.17.6",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+# pyflakes + pycodestyle, bugbear, broad excepts, modern syntax, and unused noqa directives.
+select = ["F", "E", "W", "B", "BLE", "UP", "RUF100"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Header"]  # FastAPI's dependency idiom
+
+[tool.ruff.lint.per-file-ignores]
+"src/llm.py" = ["E501"]  # prompt text and tool descriptions read better unwrapped

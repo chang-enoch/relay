@@ -1,5 +1,7 @@
 """The voice pipeline: utterance -> model proposals -> engine -> one commit."""
 
+import json
+
 from helpers import create, snap, utter
 from src.llm import TeamResult
 
@@ -63,3 +65,34 @@ def test_clarification_is_recorded_and_resolved(env):
     env.relay.llm.team.append(TeamResult("clarification", "The wireless ones.", cid, []))
     utter(env, "ana", "t2", "the wireless ones")
     assert snap(env)["clarifications"] == []
+
+
+def test_voice_turn_retries_once_when_a_manual_action_lands_mid_interpretation(env):
+    """The model proposes against version 1, but someone changed the request while it was
+    thinking. The turn re-reads the state, asks the model again, and applies the new proposal."""
+    from src.requests_engine import Actor, Context, execute
+
+    req = create(env)
+    seen_versions = []
+
+    def first(payload):
+        seen_versions.append(json.loads(payload)["current_state"]["outstanding_requests"][0]["version"])
+        ana = Actor.from_row(env.relay.db.one("SELECT * FROM participants WHERE id = ?", (env.pid("ana"),)))
+        with env.relay.db.tx() as tx:  # the manual action, landing now
+            execute(tx, ana, {"type": "update_request", "request_id": req["id"], "expected_version": 1,
+                              "changes": {"notes": "use the wireless ones"}, "idempotency_key": "m1"},
+                    Context(origin="manual"))
+        return TeamResult("team_message", "Ben accepts.", None, [
+            {"type": "accept", "request_id": req["id"], "expected_version": 1}])
+
+    def second(payload):
+        seen_versions.append(json.loads(payload)["current_state"]["outstanding_requests"][0]["version"])
+        return TeamResult("team_message", "Ben accepts.", None, [
+            {"type": "accept", "request_id": req["id"], "expected_version": 2}])
+
+    env.relay.llm.team += [first, second]
+    utter(env, "ben", "t1", "on it")
+    s = snap(env)
+    assert seen_versions == [1, 2]
+    assert s["requests"][0]["status"] == "accepted" and s["requests"][0]["version"] == 3
+    assert len(s["messages"]) == 1  # the first attempt's message was rolled back

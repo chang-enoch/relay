@@ -5,26 +5,8 @@ Needs Redis (RELAY_TEST_REDIS_URL); runs on SQLite or Postgres.
 
 from fastapi.testclient import TestClient
 
-from helpers import redis_or_skip
+from helpers import FakeSTT, receive_until, redis_or_skip, stream
 from src.main import create_app
-
-
-class FakeSTT:
-    def __init__(self, on_interim):
-        self.error = None
-
-    async def start(self): pass
-    async def send(self, pcm): pass
-    async def finish(self): return ""
-    async def abort(self): pass
-
-
-def receive_until(ws, type_: str, limit: int = 50) -> dict:
-    for _ in range(limit):
-        msg = ws.receive_json()
-        if msg.get("type") == type_:
-            return msg
-    raise AssertionError(f"no {type_} message")
 
 
 def test_two_instances_share_events_presence_and_the_floor(database_url, monkeypatch):
@@ -39,8 +21,7 @@ def test_two_instances_share_events_presence_and_the_floor(database_url, monkeyp
         sid = ana["session_id"]
         ana_h, ben_h = ({"Authorization": f"Bearer {p['token']}"} for p in (ana, ben))
 
-        with ca.websocket_connect(f"/sessions/{sid}/stream?token={ana['token']}") as ws_ana, \
-             cb.websocket_connect(f"/sessions/{sid}/stream?token={ben['token']}") as ws_ben:
+        with stream(ca, sid, ana["token"]) as ws_ana, stream(cb, sid, ben["token"]) as ws_ben:
             receive_until(ws_ana, "turn.state")
             receive_until(ws_ben, "turn.state")
 

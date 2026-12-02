@@ -77,7 +77,7 @@ class LiveTranscription:
         except websockets.ConnectionClosed as e:
             if e.rcvd and e.rcvd.code not in (1000, 1001):
                 self.error = f"transcription closed: {e.rcvd.reason or e.rcvd.code}"
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             log.exception("deepgram read failed")
             self.error = str(e)
         finally:

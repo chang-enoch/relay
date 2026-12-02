@@ -96,7 +96,7 @@ class _GeminiChat:
     def add_results(self, calls: list[ToolCall], results: list[Any]) -> None:
         self.contents.append(types.Content(role="user", parts=[
             types.Part.from_function_response(name=c.name, response={"result": r})
-            for c, r in zip(calls, results)]))
+            for c, r in zip(calls, results, strict=True)]))
 
 
 # --- OpenAI ------------------------------------------------------------------
@@ -147,7 +147,7 @@ class _OpenAIChat:
 
     def add_results(self, calls: list[ToolCall], results: list[Any]) -> None:
         self.messages += [{"role": "tool", "tool_call_id": c.id, "content": _dump(r)}
-                          for c, r in zip(calls, results)]
+                          for c, r in zip(calls, results, strict=True)]
 
 
 # --- Anthropic ---------------------------------------------------------------
@@ -208,7 +208,8 @@ class _AnthropicChat:
 
     def add_results(self, calls: list[ToolCall], results: list[Any]) -> None:
         self.messages.append({"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": c.id, "content": _dump(r)} for c, r in zip(calls, results)]})
+            {"type": "tool_result", "tool_use_id": c.id, "content": _dump(r)}
+            for c, r in zip(calls, results, strict=True)]})
 
 
 PROVIDERS = {p.name: p for p in (Gemini, OpenAI, Anthropic)}

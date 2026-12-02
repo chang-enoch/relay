@@ -1,6 +1,6 @@
 """Request lifecycle: transitions, material changes, reassignment, versions and idempotency."""
 
-from helpers import act, create
+from helpers import act, create, snap
 
 
 def test_lifecycle_and_highlight_rules(env):
@@ -70,3 +70,27 @@ def test_version_conflict_and_idempotency(env):
     first = act(env, "ana", **body).json()
     again = act(env, "ana", **body).json()
     assert again["duplicate"] and again["request"]["version"] == first["request"]["version"] == 3
+
+
+def test_a_write_that_lost_a_race_is_a_conflict_not_a_phantom_success(env, monkeypatch):
+    """Another instance commits a new version between our read and our UPDATE: the UPDATE
+    matches no row, so the action must fail with 409 and emit nothing."""
+    from src.db import Tx
+
+    req = create(env)
+    before = snap(env)
+    original = Tx.execute
+
+    def racing_execute(self, sql, params=()):
+        if sql.startswith("UPDATE requests SET assignee_id"):
+            original(self, "UPDATE requests SET version = version + 1 WHERE id = ?", (req["id"],))
+        return original(self, sql, params)
+
+    monkeypatch.setattr(Tx, "execute", racing_execute)
+    r = act(env, "ana", type="update_request", request_id=req["id"], expected_version=1,
+            changes={"notes": "lost"})
+    monkeypatch.undo()
+    assert r.status_code == 409
+    after = snap(env)
+    assert after["latest_sequence"] == before["latest_sequence"]
+    assert after["requests"] == before["requests"] and after["request_events"] == before["request_events"]
