@@ -1,8 +1,10 @@
 """Small helpers so tests read as the scenario they check."""
 
+import os
 from dataclasses import dataclass
 from itertools import count
 
+import pytest
 from fastapi.testclient import TestClient
 
 from src.pipeline import App, handle_utterance
@@ -45,3 +47,10 @@ def utter(env: Env, who: str, turn: str, text: str, mode: str = "team") -> None:
 
 def snap(env: Env, who: str = "ana") -> dict:
     return env.client.get(f"/sessions/{env.sid}/snapshot", headers=env.headers(who)).json()
+
+
+def redis_or_skip() -> str:
+    url = os.environ.get("RELAY_TEST_REDIS_URL")
+    if not url:
+        pytest.skip("set RELAY_TEST_REDIS_URL to run the Redis tests")
+    return url

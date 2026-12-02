@@ -53,7 +53,11 @@ ELEVENLABS_API_KEY = _env("ELEVENLABS_API_KEY")
 ELEVENLABS_VOICE_ID = _env("ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")
 ELEVENLABS_MODEL = _env("ELEVENLABS_MODEL", "eleven_flash_v2_5")
 
-DATABASE_PATH = _env("RELAY_DB", str(BACKEND_DIR / "relay.db"))
+# A postgresql:// URL (production), else a SQLite file (local development).
+# "postgresql://" alone takes host, user, password and database from libpq's PG* variables.
+DATABASE_URL = _env("DATABASE_URL") or _env("RELAY_DB", str(BACKEND_DIR / "relay.db"))
+# Set when more than one backend instance serves the same rooms. redis:// or rediss:// (TLS).
+REDIS_URL = _env("REDIS_URL")
 CORS_ORIGINS = [o for o in _env("RELAY_CORS_ORIGINS", "http://localhost:3000").split(",") if o]
 RETENTION_DAYS = int(_env("RELAY_RETENTION_DAYS", "7"))
 CLARIFICATION_TTL_SECONDS = int(_env("RELAY_CLARIFICATION_TTL", "300"))

@@ -1,0 +1,56 @@
+# The production shape, locally: Postgres, Redis, two backend replicas and the static
+# frontend behind nginx. Open http://localhost:8080.
+#
+#   docker compose up --build            # everything
+#   docker compose up -d postgres redis  # just the services, for `uv run` / tests
+#
+# Provider keys come from backend/.env, as for a plain `uv run`.
+
+x-api: &api
+  build: ./backend
+  env_file:
+    - path: backend/.env
+      required: false
+  environment:
+    DATABASE_URL: postgresql://relay:relay@postgres:5432/relay
+    REDIS_URL: redis://redis:6379/0
+    RELAY_CORS_ORIGINS: http://localhost:8080
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: relay
+      POSTGRES_PASSWORD: relay
+      POSTGRES_DB: relay
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relay"]
+      interval: 2s
+      retries: 15
+
+  redis:
+    image: redis:8-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 15
+
+  api1: *api
+  api2: *api
+
+  web:
+    build: ./frontend
+    ports: ["8080:80"]
+    depends_on: [api1, api2]
+
+volumes:
+  pgdata:

@@ -1,5 +1,11 @@
+// Empty means same origin: the page and the API come from one host (nginx under docker
+// compose, CloudFront in production), so there is no CORS and the socket follows the page's scheme.
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-export const WS_URL = API_URL.replace(/^http/, "ws");
+
+export function wsUrl(): string {
+  if (API_URL) return API_URL.replace(/^http/, "ws");
+  return `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}`;
+}
 
 export interface Creds {
   session_id: string;

@@ -2,7 +2,7 @@
 // Room state: snapshot + live events over the websocket, with reconnect that reloads
 // missed events after the last sequence. Also owns push-to-talk and Ask Relay playback.
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
-import { api, Creds, WS_URL } from "./api";
+import { api, Creds, wsUrl } from "./api";
 import { joinLiveKit, AudioState, LiveKitSession } from "./livekit";
 import { FRAME_MS, Mic, startMic } from "./mic";
 import type { Clarification, ComponentState, Exchange, Message, Participant, Req, RequestEvent, ServerEvent, Snapshot, TurnState } from "./types";
@@ -314,7 +314,7 @@ export function useRoom(creds: Creds | null) {
         if ((err as { status?: number }).status === 401) { dispatch({ t: "event", e: { type: "session.closed", payload: {}, ephemeral: true } }); return; }
       }
       if (stopped) return; // effect was cleaned up while we were loading
-      const sock = new WebSocket(`${WS_URL}/sessions/${creds.session_id}/stream?token=${encodeURIComponent(creds.token)}`);
+      const sock = new WebSocket(`${wsUrl()}/sessions/${creds.session_id}/stream?token=${encodeURIComponent(creds.token)}`);
       sock.binaryType = "arraybuffer";
       ws.current = sock;
       sock.onopen = () => {

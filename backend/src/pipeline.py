@@ -9,14 +9,13 @@ import asyncio
 import base64
 import json
 import logging
-import sqlite3
 from datetime import UTC, datetime, timedelta
 
 from . import config, llm, state, stt, tts
-from .db import Database, Tx, dumps, iso, new_id, now
+from .db import Database, IntegrityError, Row, Tx, dumps, iso, new_id, now
 from .hub import Hub
 from .requests_engine import ActionError, Actor, Context, VersionConflict, execute
-from .turns import Floor, Turn
+from .turns import Floor, MemoryFloors, Turn
 
 log = logging.getLogger("relay.pipeline")
 
@@ -26,11 +25,14 @@ def ephemeral(type_: str, payload: dict) -> dict:
 
 
 class Room:
+    """This instance's runtime for one room: the turns whose audio arrives here, connection
+    leases, and background work. The floor itself is shared (app.floors)."""
+
     def __init__(self, app: "App", session_id: str):
         self.app = app
         self.session_id = session_id
         self.lock = asyncio.Lock()  # serialises team interpretation + commit for the room
-        self.floor = Floor()
+        self.turns: dict[tuple[str, str], Turn] = {}  # (participant id, mode) -> live turn here
         self.leases: dict[str, asyncio.Task] = {}
         self.tasks: set[asyncio.Task] = set()
 
@@ -51,32 +53,43 @@ class Room:
         task.add_done_callback(self.tasks.discard)
         return task
 
-    def broadcast_floor(self) -> None:
-        self.send(ephemeral("turn.state", self.floor.public()))
+    async def floor_state(self) -> dict:
+        return (await self.app.floors.get(self.session_id)).public()
+
+    async def _change_floor(self, change) -> None:
+        """Apply a floor change, hand a free floor to the next in line, tell everyone."""
+        def apply(floor: Floor):
+            change(floor)
+            return floor.grant_next()
+        granted, public = await self.app.floors.update(self.session_id, apply)
+        if granted:
+            # The grantee's socket may be on another instance: that instance starts the turn.
+            self.app.hub.send(self.session_id, {"internal": "start_turn", "turn_id": granted["turn_id"]},
+                              granted["participant_id"])
+        self.send(ephemeral("turn.state", public))
 
     # ------------------------------------------------------------ turns
-    def request_turn(self, pid: str, mode: str) -> None:
-        turn = self.floor.request(pid, mode)
-        if turn:
-            self._start(turn)
-        self.broadcast_floor()
+    async def request_turn(self, pid: str, mode: str) -> None:
+        if mode == "ask":  # private: never takes the floor, always on this instance
+            if (pid, "ask") not in self.turns:
+                self.start_turn(Turn(new_id("turn"), pid, "ask"))
+            return
+        await self._change_floor(lambda f: f.request(pid))
 
-    def cancel_turn(self, pid: str) -> None:
-        self.floor.cancel(pid)
-        self.broadcast_floor()
+    async def cancel_turn(self, pid: str) -> None:
+        await self._change_floor(lambda f: f.cancel(pid))
 
-    def release_turn(self, pid: str, mode: str | None = None, process: bool = True) -> None:
-        turn = self.floor.release(pid, mode)
-        if turn:
-            self.spawn(self._finish(turn, process))
-            self.send(ephemeral("turn.ended", {"turn_id": turn.id, "mode": turn.mode}), pid)
-        nxt = self.floor.grant_next()
-        if nxt:
-            self._start(nxt)
-        self.broadcast_floor()
+    async def release_turn(self, pid: str, mode: str | None = None, process: bool = True) -> None:
+        for m in ("team", "ask"):
+            if mode in (None, m) and (turn := self.turns.pop((pid, m), None)):
+                self.spawn(self._finish(turn, process))
+                self.send(ephemeral("turn.ended", {"turn_id": turn.id, "mode": turn.mode}), pid)
+        if mode in (None, "team"):
+            await self._change_floor(lambda f: f.release(pid))
 
-    def _start(self, turn: Turn) -> None:
+    def start_turn(self, turn: Turn) -> None:
         pid = turn.participant_id
+        self.turns[(pid, turn.mode)] = turn
         self.send(ephemeral("turn.granted", {"turn_id": turn.id, "mode": turn.mode}), pid)
         if turn.mode == "team":
             on_interim = lambda text: self.send(ephemeral(  # noqa: E731
@@ -98,8 +111,10 @@ class Room:
         turn.start_task = self.spawn(start())
 
     async def audio(self, pid: str, mode: str, pcm: bytes) -> None:
-        turn = self.floor.active(pid, mode)
+        turn = self.turns.get((pid, mode))
         if turn and turn.stt:
+            if mode == "team":
+                self.app.floors.touch(self.session_id)
             await turn.stt.send(pcm)
 
     async def _finish(self, turn: Turn, process: bool) -> None:
@@ -127,41 +142,67 @@ class Room:
             task.cancel()
 
     def disconnected(self, pid: str) -> None:
-        if self.floor.active(pid, "team") or self.floor.active(pid, "ask") or pid in self.floor.queue:
-            async def expire():
-                await asyncio.sleep(config.TURN_LEASE_SECONDS)
-                self.leases.pop(pid, None)
-                self.floor.cancel(pid)
-                self.release_turn(pid, process=False)
-            self.leases[pid] = self.spawn(expire())
+        """Give a dropped participant a few seconds to come back before freeing their turn."""
+        async def expire():
+            await asyncio.sleep(config.TURN_LEASE_SECONDS)
+            self.leases.pop(pid, None)
+            if pid in await self.app.hub.connected_ids(self.session_id):
+                # Back, but on another instance: their audio now arrives there, so this
+                # instance's half-finished transcription can never complete.
+                for m in ("team", "ask"):
+                    if turn := self.turns.pop((pid, m), None):
+                        self.spawn(self._finish(turn, process=False))
+                return
+            floor = await self.app.floors.get(self.session_id)
+            if floor.involves(pid) or any(k[0] == pid for k in self.turns):
+                await self._change_floor(lambda f: f.cancel(pid))
+                await self.release_turn(pid, process=False)
+        self.leases[pid] = self.spawn(expire())
 
     # ------------------------------------------------------------ shutdown
     async def close(self) -> None:
         """Room deleted: stop open transcriptions and any work still in flight."""
-        for turn in (self.floor.speaker, *self.floor.private.values()):
-            if turn and turn.stt:
+        for turn in list(self.turns.values()):
+            if turn.stt:
                 await turn.stt.abort()
+        self.turns.clear()
         for task in (*self.tasks, *self.leases.values()):
             task.cancel()
 
 
 class App:
-    def __init__(self, db: Database, hub: Hub):
+    def __init__(self, db: Database, hub: Hub, floors=None):
         self.db = db
         self.hub = hub
+        self.floors = floors or MemoryFloors()
         self.rooms: dict[str, Room] = {}
         self.llm = llm  # swappable in tests
         self.tts = tts
+        hub.on_internal = self._internal
 
     def room(self, session_id: str) -> Room:
         if session_id not in self.rooms:
             self.rooms[session_id] = Room(self, session_id)
         return self.rooms[session_id]
 
+    def _internal(self, session_id: str, msg: dict, to: str) -> None:
+        """Instructions from any instance (including this one), delivered via the hub."""
+        kind = msg["internal"]
+        if kind == "start_turn":
+            # The floor went to `to`, whose socket is on this instance.
+            room = self.room(session_id)
+            current = room.turns.get((to, "team"))
+            if current is None or current.id != msg["turn_id"]:
+                room.start_turn(Turn(msg["turn_id"], to, "team"))
+        elif kind == "close":
+            room = self.rooms.pop(session_id, None)
+            if room:
+                asyncio.get_running_loop().create_task(room.close())
+
 
 # ---------------------------------------------------------------- pipeline
 
-def _speaker(db: Database, pid: str) -> sqlite3.Row | None:
+def _speaker(db: Database, pid: str) -> Row | None:
     return db.one("SELECT * FROM participants WHERE id = ?", (pid,))
 
 
@@ -178,7 +219,7 @@ async def handle_utterance(app: App, session_id: str, pid: str, turn_id: str, mo
             tx.execute("INSERT INTO utterances (id, session_id, participant_id, turn_id, mode,"
                        " transcript, created_at) VALUES (?,?,?,?,?,?,?)",
                        (utterance_id, session_id, pid, turn_id, mode, transcript, now()))
-    except sqlite3.IntegrityError:
+    except IntegrityError:
         log.info("duplicate utterance %s/%s ignored", pid, turn_id)
         return
     speaker = _speaker(app.db, pid)
@@ -191,13 +232,13 @@ async def handle_utterance(app: App, session_id: str, pid: str, turn_id: str, mo
     await answer_question(app, room, speaker, utterance_id, transcript)
 
 
-async def _team_turn(app: App, room: Room, speaker: sqlite3.Row, turn_id: str, utterance_id: str,
+async def _team_turn(app: App, room: Room, speaker: Row, turn_id: str, utterance_id: str,
                      transcript: str) -> bool:
     """Interpret and commit a team utterance. Returns True if it was a question for Relay instead."""
     pid, session_id = speaker["id"], speaker["session_id"]
     async with room.lock:
         for attempt in (1, 2):
-            st = state.build_state(app.db, session_id, pid, app.hub.connected_ids(session_id))
+            st = state.build_state(app.db, session_id, pid, await app.hub.connected_ids(session_id))
             payload = app.llm.llm_input(dict(speaker), transcript, utterance_id, "team", st)
             try:
                 result = await app.llm.interpret_team(payload)
@@ -221,7 +262,7 @@ async def _team_turn(app: App, room: Room, speaker: sqlite3.Row, turn_id: str, u
     return False
 
 
-def _commit_team(app: App, speaker: sqlite3.Row, turn_id: str, utterance_id: str, transcript: str,
+def _commit_team(app: App, speaker: Row, turn_id: str, utterance_id: str, transcript: str,
                  result: llm.TeamResult) -> list[str]:
     """One transaction: the message plus every valid proposal. Returns why any proposal failed."""
     session_id = speaker["session_id"]
@@ -262,14 +303,14 @@ def _commit_team(app: App, speaker: sqlite3.Row, turn_id: str, utterance_id: str
         if result.classification == "clarification":
             resolved = [r["id"] for r in tx.all(
                 "UPDATE clarifications SET resolved_at = ? WHERE session_id = ? AND participant_id = ?"
-                " AND resolved_at IS NULL AND (id = ? OR ? IS NULL) RETURNING id",
+                " AND resolved_at IS NULL AND (id = ? OR CAST(? AS TEXT) IS NULL) RETURNING id",
                 (now(), session_id, speaker["id"], result.clarification_id, result.clarification_id))]
             if resolved:
                 tx.emit(session_id, "clarification.resolved", {"ids": resolved})
     return failures
 
 
-def _clarify(tx: Tx, speaker: sqlite3.Row, proposal: dict) -> None:
+def _clarify(tx: Tx, speaker: Row, proposal: dict) -> None:
     session_id = speaker["session_id"]
     question = str(proposal.get("question", "")).strip() or "Could you clarify that?"
     related = proposal.get("related_request_id")
@@ -290,11 +331,11 @@ def _clarify(tx: Tx, speaker: sqlite3.Row, proposal: dict) -> None:
     tx.emit(session_id, "clarification.created", clarification)
 
 
-async def answer_question(app: App, room: Room, speaker: sqlite3.Row, utterance_id: str,
+async def answer_question(app: App, room: Room, speaker: Row, utterance_id: str,
                           question: str) -> None:
     """Read-only route. The answer goes only to the asker."""
     session_id, pid = speaker["session_id"], speaker["id"]
-    st = state.build_state(app.db, session_id, pid, app.hub.connected_ids(session_id))
+    st = state.build_state(app.db, session_id, pid, await app.hub.connected_ids(session_id))
     payload = app.llm.llm_input(dict(speaker), question, utterance_id, "question", st)
 
     async def run_tool(name: str, args: dict):

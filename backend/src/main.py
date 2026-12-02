@@ -13,6 +13,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Web
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from redis.asyncio import Redis
 
 from . import config
 from .db import Database, dumps, new_id, now, purge_expired, row_dict
@@ -20,6 +21,7 @@ from .hub import Connection, Hub
 from .pipeline import App, ephemeral, handle_utterance, share_answer
 from .requests_engine import ALL_PERMISSIONS, ActionError, Actor, Context, execute, public_participant, public_request
 from .state import serialize_message
+from .turns import MemoryFloors, RedisFloors
 
 log = logging.getLogger("relay")
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -62,23 +64,35 @@ def client_key(request: Request) -> str:
     return request.client.host if request.client else "?"
 
 
-def create_app(db_path: str | None = None) -> FastAPI:
-    hub = Hub()
-    db = Database(db_path or config.DATABASE_PATH, publish=hub.publish)
-    relay = App(db, hub)
+def create_app(database_url: str | None = None, redis_url: str | None = None) -> FastAPI:
+    """database_url: a SQLite path or postgresql:// URL. redis_url: set when several instances
+    serve the same rooms (fan-out, presence and the speaking floor then live in Redis)."""
+    redis_url = config.REDIS_URL if redis_url is None else redis_url
+    redis = Redis.from_url(redis_url) if redis_url else None
+    hub = Hub(redis)
+    db = Database(database_url or config.DATABASE_URL, publish=hub.publish)
+    relay = App(db, hub, RedisFloors(redis) if redis else MemoryFloors())
     joins = RateLimiter(limit=20, window=60)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         if not logging.getLogger().handlers:  # uvicorn only configures its own loggers
             logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
-        purged = purge_expired(db.conn, config.RETENTION_DAYS)
+        purged = purge_expired(db, config.RETENTION_DAYS)
         if purged:
             log.info("purged %d expired sessions", purged)
         missing = config.missing_keys()
         if missing:
             log.warning("Missing provider keys (set them in backend/.env): %s", ", ".join(missing))
-        yield
+        log.info("database: %s; fan-out: %s", "postgres" if db.postgres else "sqlite",
+                 f"redis (instance {hub.instance})" if redis else "in-process")
+        await hub.start()
+        try:
+            yield
+        finally:
+            await hub.stop()
+            if redis:
+                await redis.aclose()
 
     app = FastAPI(title="Relay", lifespan=lifespan)
     app.state.relay = relay
@@ -160,7 +174,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/sessions/{session_id}/snapshot")
     async def snapshot(session_id: str, actor: Actor = Depends(auth)):
         session = db.one("SELECT * FROM sessions WHERE id = ?", (session_id,))
-        online = hub.connected_ids(session_id)
+        online = await hub.connected_ids(session_id)
         participants = [
             {**public_participant(r), "online": r["id"] in online}
             for r in db.all("SELECT * FROM participants WHERE session_id = ? ORDER BY created_at", (session_id,))
@@ -181,7 +195,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "clarifications": [dict(r) for r in db.all(
                 "SELECT * FROM clarifications WHERE session_id = ? AND resolved_at IS NULL AND expires_at > ?",
                 (session_id, now()))],
-            "turn": relay.room(session_id).floor.public(),
+            "turn": await relay.room(session_id).floor_state(),
             "providers": config.provider_status(),
             "latest_sequence": session["event_seq"],
         }
@@ -212,7 +226,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if room:
             async with room.lock:  # let a commit in progress finish, then stop everything else
                 await room.close()
-        db.conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        await relay.floors.drop(session_id)
         hub.send(session_id, ephemeral("session.closed", {}))
         hub.close_session(session_id)
         return {"ok": True}
@@ -227,10 +242,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
             return
         room = relay.room(session_id)
         conn = Connection(session_id, actor.id)
-        hub.add(conn)
+        await hub.add(conn)
         room.connected(actor.id)
         hub.send(session_id, ephemeral("presence", {"participant_id": actor.id, "online": True}))
-        conn.queue.put_nowait(ephemeral("turn.state", room.floor.public()))
+        conn.queue.put_nowait(ephemeral("turn.state", await room.floor_state()))
 
         async def sender():
             while (msg := await conn.queue.get()) is not None:
@@ -255,11 +270,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     continue
                 kind = control.get("type")
                 if kind == "turn.request":
-                    room.request_turn(actor.id, "ask" if control.get("mode") == "ask" else "team")
+                    await room.request_turn(actor.id, "ask" if control.get("mode") == "ask" else "team")
                 elif kind == "turn.release":
-                    room.release_turn(actor.id, control.get("mode"))
+                    await room.release_turn(actor.id, control.get("mode"))
                 elif kind == "turn.cancel":
-                    room.cancel_turn(actor.id)
+                    await room.cancel_turn(actor.id)
                 elif kind == "utterance.text":
                     # Typed fallback: same pipeline, same identity, its own turn id.
                     text = str(control.get("text") or "")[:2000]
@@ -271,9 +286,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
             pass
         finally:
             send_task.cancel()
-            hub.remove(conn)
-            if actor.id not in hub.connected_ids(session_id):
-                db.conn.execute(
+            await hub.remove(conn)
+            if actor.id not in await hub.connected_ids(session_id):
+                db.execute(
                     "UPDATE participants SET last_seen_sequence ="
                     " (SELECT event_seq FROM sessions WHERE id = ?) WHERE id = ?", (session_id, actor.id))
                 hub.send(session_id, ephemeral("presence", {"participant_id": actor.id, "online": False}))

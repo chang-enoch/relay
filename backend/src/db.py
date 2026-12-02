@@ -1,5 +1,9 @@
-"""SQLite access: one connection, numbered SQL migrations, and a transaction helper
-that appends replay events and publishes them only after commit."""
+"""Database access: SQLite for local development and tests, Postgres in production.
+
+One connection, numbered SQL migrations, and a transaction helper that appends replay
+events and publishes them only after commit. The SQL is written once with `?`
+placeholders; the Postgres connection translates them, so every query runs on both.
+"""
 
 import json
 import sqlite3
@@ -10,7 +14,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import psycopg
+
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
+MIGRATION_LOCK = 7_301_942  # Postgres advisory lock: instances starting together migrate one at a time
+
+# A duplicate insert, on either database.
+IntegrityError = (sqlite3.IntegrityError, psycopg.IntegrityError)
 
 
 def iso(dt: datetime) -> str:
@@ -30,8 +40,54 @@ def dumps(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), default=str)
 
 
-def connect(path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+def is_postgres(url: str) -> bool:
+    return url.startswith(("postgres://", "postgresql://"))
+
+
+class Row(dict):
+    """A Postgres row that reads like sqlite3.Row: by column name or by position."""
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+def _row_factory(cursor: psycopg.Cursor):
+    names = [c.name for c in cursor.description or ()]
+    return lambda values: Row(zip(names, values))
+
+
+class PostgresConnection:
+    """The slice of the sqlite3.Connection API the app uses, over psycopg."""
+
+    def __init__(self, url: str, **kwargs):
+        self.url, self.kwargs = url, kwargs
+        self._conn = self._open()
+
+    def _open(self) -> psycopg.Connection:
+        # Autocommit, so transactions are exactly the BEGIN/COMMIT the app issues.
+        return psycopg.connect(self.url, autocommit=True, row_factory=_row_factory, **self.kwargs)
+
+    def ensure(self) -> None:
+        """Reconnect if the server dropped us (a failover or restart), outside a transaction."""
+        if self._conn.closed or self._conn.broken:
+            self._conn = self._open()
+
+    def execute(self, sql: str, params: tuple | list = ()) -> psycopg.Cursor:
+        return self._conn.execute(sql.replace("%", "%%").replace("?", "%s"), params)
+
+
+def connect(url: str, **pg_kwargs) -> sqlite3.Connection | PostgresConnection:
+    if is_postgres(url):
+        conn = PostgresConnection(url, **pg_kwargs)
+        conn.execute("SELECT pg_advisory_lock(?)", (MIGRATION_LOCK,))
+        try:
+            migrate(conn)
+        finally:
+            conn.execute("SELECT pg_advisory_unlock(?)", (MIGRATION_LOCK,))
+        return conn
+    conn = sqlite3.connect(url, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
@@ -39,9 +95,9 @@ def connect(path: str) -> sqlite3.Connection:
     return conn
 
 
-def migrate(conn: sqlite3.Connection) -> None:
+def migrate(conn) -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)")
-    applied = {r[0] for r in conn.execute("SELECT version FROM schema_migrations")}
+    applied = {r[0] for r in conn.execute("SELECT version FROM schema_migrations").fetchall()}
     for path in sorted(MIGRATIONS_DIR.glob("*.sql")):
         version = int(path.name.split("_", 1)[0])
         if version in applied:
@@ -58,29 +114,25 @@ def migrate(conn: sqlite3.Connection) -> None:
             raise
 
 
-def purge_expired(conn: sqlite3.Connection, days: int) -> int:
-    cutoff = iso(datetime.now(UTC) - timedelta(days=days))
-    cur = conn.execute("DELETE FROM sessions WHERE created_at < ?", (cutoff,))
-    return cur.rowcount
-
-
 class Tx:
     """An open transaction. emit() records a replay event; events are published after commit."""
 
-    def __init__(self, conn: sqlite3.Connection):
+    def __init__(self, conn):
         self.conn = conn
         self.events: list[dict] = []
 
-    def execute(self, sql: str, params: tuple | dict = ()) -> sqlite3.Cursor:
+    def execute(self, sql: str, params: tuple | list = ()):
         return self.conn.execute(sql, params)
 
-    def one(self, sql: str, params: tuple | dict = ()) -> sqlite3.Row | None:
+    def one(self, sql: str, params: tuple | list = ()) -> Row | None:
         return self.conn.execute(sql, params).fetchone()
 
-    def all(self, sql: str, params: tuple | dict = ()) -> list[sqlite3.Row]:
+    def all(self, sql: str, params: tuple | list = ()) -> list[Row]:
         return self.conn.execute(sql, params).fetchall()
 
     def next_sequence(self, session_id: str) -> int:
+        # Also locks the session row until commit, so concurrent writers to one room
+        # (on any instance) take sequence numbers strictly in turn.
         row = self.one(
             "UPDATE sessions SET event_seq = event_seq + 1 WHERE id = ? RETURNING event_seq",
             (session_id,),
@@ -110,32 +162,50 @@ class Tx:
 
 
 class Database:
-    def __init__(self, path: str, publish: Callable[[list[dict]], None] | None = None):
-        self.conn = connect(path)
+    """`url` is a SQLite file path or a postgresql:// URL."""
+
+    def __init__(self, url: str, publish: Callable[[list[dict]], None] | None = None, **pg_kwargs):
+        self.postgres = is_postgres(url)
+        self.conn = connect(url, **pg_kwargs)
         self.publish = publish or (lambda events: None)
+
+    def _ready(self):
+        if self.postgres:
+            self.conn.ensure()
+        return self.conn
 
     @contextmanager
     def tx(self) -> Iterator[Tx]:
-        """BEGIN IMMEDIATE ... COMMIT; publish emitted events only once committed."""
-        tx = Tx(self.conn)
-        self.conn.execute("BEGIN IMMEDIATE")
+        """BEGIN ... COMMIT; publish emitted events only once committed."""
+        conn = self._ready()
+        tx = Tx(conn)
+        # SQLite: take the write lock up front. Postgres: row locks do the same job.
+        conn.execute("BEGIN" if self.postgres else "BEGIN IMMEDIATE")
         try:
             yield tx
-            self.conn.execute("COMMIT")
+            conn.execute("COMMIT")
         except BaseException:
-            self.conn.execute("ROLLBACK")
+            conn.execute("ROLLBACK")
             raise
         if tx.events:
             self.publish(tx.events)
 
-    def one(self, sql: str, params: tuple | dict = ()) -> sqlite3.Row | None:
-        return self.conn.execute(sql, params).fetchone()
+    def execute(self, sql: str, params: tuple | list = ()):
+        return self._ready().execute(sql, params)
 
-    def all(self, sql: str, params: tuple | dict = ()) -> list[sqlite3.Row]:
-        return self.conn.execute(sql, params).fetchall()
+    def one(self, sql: str, params: tuple | list = ()) -> Row | None:
+        return self._ready().execute(sql, params).fetchone()
+
+    def all(self, sql: str, params: tuple | list = ()) -> list[Row]:
+        return self._ready().execute(sql, params).fetchall()
 
 
-def row_dict(row: sqlite3.Row | None, json_fields: tuple[str, ...] = ()) -> dict | None:
+def purge_expired(db: Database, days: int) -> int:
+    cutoff = iso(datetime.now(UTC) - timedelta(days=days))
+    return db.execute("DELETE FROM sessions WHERE created_at < ?", (cutoff,)).rowcount
+
+
+def row_dict(row, json_fields: tuple[str, ...] = ()) -> dict | None:
     if row is None:
         return None
     d = dict(row)

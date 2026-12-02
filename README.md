@@ -6,8 +6,8 @@ requests highlighted until they're completed or cancelled. **Ask Relay** answers
 questions about the room privately, with an option to share the answer.
 
 ```
-backend/   Python · FastAPI · SQLite      (uv)
-frontend/  Next.js · TypeScript · Tailwind (npm)
+backend/   Python · FastAPI · SQLite or Postgres · Redis (uv)
+frontend/  Next.js static export · TypeScript · Tailwind (npm)
 ```
 
 ## Run it
@@ -28,6 +28,25 @@ cd frontend && npm install && npm run dev
 Open the app at **http://localhost:3000** (not 127.0.0.1: the backend's CORS setting allows
 `localhost` only). The backend logs any missing provider keys at startup, and the room's status pills
 show which providers are configured.
+
+### Production shape, locally (Docker)
+
+```bash
+docker compose up --build    # → http://localhost:8080
+```
+
+Postgres, Redis, **two backend replicas** and the static frontend behind nginx, which serves the
+pages and spreads API and websocket traffic round-robin over the replicas — the same layout as
+CloudFront → ALB → ECS tasks in AWS. Keys still come from `backend/.env`.
+
+### Tests
+
+```bash
+cd backend && uv run pytest                      # SQLite, single process
+docker compose up -d postgres redis              # then the same suite on Postgres + Redis,
+RELAY_TEST_DATABASE_URL=postgresql://relay:relay@localhost:5432/relay \
+RELAY_TEST_REDIS_URL=redis://localhost:6379/15 uv run pytest
+```
 
 ## Try it
 
@@ -55,6 +74,13 @@ the other. Enable the microphone, then hold **Hold to talk** (or Space):
   identity, permissions, lifecycle transitions, `expected_version`, idempotency keys. Material
   changes (description, quantity, destination, instructions, assignee) bump `instruction_revision`,
   clear acceptance and send active work back to Open.
+- **Running several instances.** With `REDIS_URL` set, any number of backend instances can serve
+  one room (`hub.py`, `turns.py`). Every event is published on the room's Redis channel and each
+  instance forwards it to its own sockets. Presence is a sorted set of connections whose expiry each
+  instance keeps pushing forward. The speaking floor is one JSON value per room, changed under a
+  Redis lock. A grant is routed to the instance holding the speaker's socket, which runs their
+  transcription. A speaker whose instance dies loses the floor after 30 s. Postgres row locks keep
+  event sequences gap-free across instances. Without Redis, everything stays in one process.
 - **Questions** use only read-only tools (`get_status`, `get_request`, `search_messages`,
   `get_updates_since`), and the answer is spoken to the asker through ElevenLabs. Private exchanges
   never enter shared state, prompts, snapshots or replay.
